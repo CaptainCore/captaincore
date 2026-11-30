@@ -60,7 +60,7 @@ run_command() {
   # --------------------------------------------------
 
   rclone_config_file="$path/${site}_${site_id}/rclone.conf"
-  ftp_output=$( { rclone lsd ${environment}:$home_directory --config="$rclone_config_file" ; } 2>&1 )
+  ftp_output=$( { rclone lsd ${environment}:$home_directory --config="$rclone_config_file" --contimeout 15s --timeout 30s --retries 1 --low-level-retries 1 ; } 2>&1 )
   ftp_search_for_wordpress=$( echo "$ftp_output" | perl -wnE'say for /wp-admin/g' )
 
   if [[ $ftp_search_for_wordpress != "wp-admin"* ]]; then
@@ -137,6 +137,14 @@ for line in sys.stdin:
     fi
   else
     echo "$update_output"
+  fi
+
+  # Surface timeout warnings from remote steps without skipping post-update quicksave
+  if [[ -n "$update_errors" ]]; then
+    timeout_warnings=$( echo "$update_errors" | grep -E "^\[timeout\]" )
+    if [[ -n "$timeout_warnings" ]]; then
+      echo "$timeout_warnings" | sed 's/^/  /' >&2
+    fi
   fi
 
   echo "Quicksave after update..."

@@ -1027,10 +1027,18 @@ func handleProgressKill(w http.ResponseWriter, r *http.Request) {
 	status := "cleaned"
 
 	if running {
-		// Kill the process group (negative PID) to stop xargs children too
-		err = syscall.Kill(-pid, syscall.SIGTERM)
-		if err != nil {
-			// Fallback: kill just the process
+		// Kill the process group only if pid is a process group leader (e.g.
+		// spawned via captaincore server). For cron-launched bulk jobs, /bin/sh
+		// owns the PGID so -pid would fail or hit the wrapper shell; signalling
+		// pid directly triggers runBulk's SIGTERM handler, which tears down
+		// every worker's own process group cleanly.
+		pgid, pgidErr := syscall.Getpgid(pid)
+		if pgidErr == nil && pgid == pid {
+			err = syscall.Kill(-pid, syscall.SIGTERM)
+			if err != nil {
+				err = syscall.Kill(pid, syscall.SIGTERM)
+			}
+		} else {
 			err = syscall.Kill(pid, syscall.SIGTERM)
 		}
 		if err != nil {

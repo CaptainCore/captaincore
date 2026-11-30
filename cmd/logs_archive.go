@@ -35,14 +35,17 @@ var logsArchiveCmd = &cobra.Command{
 			strings.HasPrefix(target, "@all")
 
 		if isBulk {
+			siteTimeoutSet := flagSiteTimeoutSet || cmd.Flags().Changed("site-timeout") || rootCmd.PersistentFlags().Changed("site-timeout")
 			cfg := BulkConfig{
-				Command:   "logs/archive",
-				Targets:   []string{target},
-				Flags:     collectLogsArchiveFlags(),
-				CaptainID: captainID,
-				Parallel:  flagParallel,
-				Label:     flagLabel,
-				Debug:     flagDebug,
+				Command:        "logs/archive",
+				Targets:        []string{target},
+				Flags:          collectLogsArchiveFlags(),
+				CaptainID:      captainID,
+				Parallel:       flagParallel,
+				Label:          flagLabel,
+				Debug:          flagDebug,
+				SiteTimeout:    flagSiteTimeout,
+				SiteTimeoutSet: siteTimeoutSet,
 			}
 			if err := runBulk(cfg); err != nil {
 				os.Exit(1)

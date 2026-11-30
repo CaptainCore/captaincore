@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -18,16 +19,19 @@ Unknown flags are passed through to the sub-command, so you can write:
   captaincore bulk ssh @production --command="wp option get home"
 
 Flags:
-  -p, --parallel int    Number of sites to run at same time (default 10)
-  -d, --debug           Debug mode
-      --captain-id string Captain ID (default "1")
-      --fleet             Fleet mode
-      --label             Print colored site name headers
-      --config string     Config file (default "~/.captaincore/config.json")
-  -h, --help             Show this help`,
+  -p, --parallel int          Number of sites to run at same time (default 10)
+      --site-timeout duration Per-site timeout (e.g. 15m, 0 to disable; defaults vary by command)
+  -d, --debug                 Debug mode
+      --captain-id string     Captain ID (default "1")
+      --fleet                 Fleet mode
+      --label                 Print colored site name headers
+      --config string         Config file (default "~/.captaincore/config.json")
+  -h, --help                  Show this help`,
 	DisableFlagParsing: true,
 	Run: func(cmd *cobra.Command, args []string) {
 		// Manual arg parsing since DisableFlagParsing is true.
+		flagSiteTimeoutSet = false
+		flagSiteTimeout = 0
 		var positionalArgs []string
 		var passthroughFlags []string
 		i := 0
@@ -58,6 +62,25 @@ Flags:
 				if i < len(args) {
 					p, _ := strconv.Atoi(args[i])
 					flagParallel = p
+				}
+			case strings.HasPrefix(arg, "--site-timeout="):
+				if d, err := time.ParseDuration(strings.SplitN(arg, "=", 2)[1]); err == nil {
+					flagSiteTimeout = d
+					flagSiteTimeoutSet = true
+				} else {
+					fmt.Fprintf(os.Stderr, "Error: invalid --site-timeout value: %v\n", err)
+					os.Exit(1)
+				}
+			case arg == "--site-timeout":
+				i++
+				if i < len(args) {
+					if d, err := time.ParseDuration(args[i]); err == nil {
+						flagSiteTimeout = d
+						flagSiteTimeoutSet = true
+					} else {
+						fmt.Fprintf(os.Stderr, "Error: invalid --site-timeout value: %v\n", err)
+						os.Exit(1)
+					}
 				}
 			case strings.HasPrefix(arg, "--config="):
 				cfgFile = strings.SplitN(arg, "=", 2)[1]
@@ -91,13 +114,15 @@ Flags:
 		bulkCommand = strings.Replace(bulkCommand, " ", "/", -1)
 
 		cfg := BulkConfig{
-			Command:   bulkCommand,
-			Targets:   positionalArgs[1:],
-			Flags:     passthroughFlags,
-			CaptainID: captainID,
-			Parallel:  flagParallel,
-			Label:     flagLabel,
-			Debug:     flagDebug,
+			Command:        bulkCommand,
+			Targets:        positionalArgs[1:],
+			Flags:          passthroughFlags,
+			CaptainID:      captainID,
+			Parallel:       flagParallel,
+			Label:          flagLabel,
+			Debug:          flagDebug,
+			SiteTimeout:    flagSiteTimeout,
+			SiteTimeoutSet: flagSiteTimeoutSet,
 		}
 
 		if flagFleet {

@@ -1,11 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // TestBulkArgQuoting verifies that the bulk script preserves flag values
@@ -408,5 +412,112 @@ result=ok action=info stage=cli-render from=7.1 to=7.1.1 url=https://example.com
 	updated, skipped, failed, probed := countCoreUpdateResults([]bulkSiteResult{res})
 	if failed != 0 || skipped != 1 || probed != 1 || updated != 0 {
 		t.Fatalf("counts updated=%d skipped=%d failed=%d probed=%d", updated, skipped, failed, probed)
+	}
+}
+
+func TestResolveSiteTimeout(t *testing.T) {
+	if got := resolveSiteTimeout(BulkConfig{Command: "update"}); got != 20*time.Minute {
+		t.Errorf("update default timeout = %s, want 20m", got)
+	}
+	if got := resolveSiteTimeout(BulkConfig{Command: "ssh"}); got != 15*time.Minute {
+		t.Errorf("ssh default timeout = %s, want 15m", got)
+	}
+	if got := resolveSiteTimeout(BulkConfig{Command: "backup/generate"}); got != 0 {
+		t.Errorf("backup/generate default timeout = %s, want 0 (unlimited)", got)
+	}
+	if got := resolveSiteTimeout(BulkConfig{Command: "update", SiteTimeout: 5 * time.Minute, SiteTimeoutSet: true}); got != 5*time.Minute {
+		t.Errorf("explicit timeout = %s, want 5m", got)
+	}
+	if got := resolveSiteTimeout(BulkConfig{Command: "update", SiteTimeout: 0, SiteTimeoutSet: true}); got != 0 {
+		t.Errorf("explicit disable timeout = %s, want 0", got)
+	}
+}
+
+func TestRunBulkWorkerTimeoutKillsProcessGroup(t *testing.T) {
+	origGrace := bulkKillGrace
+	bulkKillGrace = 100 * time.Millisecond
+	defer func() { bulkKillGrace = origGrace }()
+
+	pidFile := t.TempDir() + "/child.pid"
+	// Spawn a nested sleep child and ignore SIGTERM in the wrapper to prove
+	// the SIGKILL fallback reaps the entire process group cleanly.
+	cmd := exec.Command("bash", "-c", `trap '' TERM; sleep 60 & echo $! > "$1"; wait`, "_", pidFile)
+
+	var mu sync.Mutex
+	start := time.Now()
+	_, exitCode, timedOut := runBulkWorker(context.Background(), cmd, "hung-site", 250*time.Millisecond, true, false, &mu)
+	elapsed := time.Since(start)
+
+	if !timedOut {
+		t.Fatalf("expected timedOut=true, got false (exitCode=%d)", exitCode)
+	}
+	if exitCode != bulkTimeoutExitCode {
+		t.Errorf("exitCode = %d, want %d", exitCode, bulkTimeoutExitCode)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("worker took %s to terminate after 250ms timeout", elapsed)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected child pid file: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	// Give the kernel a brief moment to finish reaping the killed grandchild.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(childPID, 0) != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("grandchild process %d survived process-group kill", childPID)
+}
+
+func TestRunBulkWorkerParentCancelKillsProcessGroup(t *testing.T) {
+	origGrace := bulkKillGrace
+	bulkKillGrace = 100 * time.Millisecond
+	defer func() { bulkKillGrace = origGrace }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+
+	cmd := exec.Command("bash", "-c", "sleep 60 & wait")
+	var mu sync.Mutex
+	start := time.Now()
+	_, exitCode, timedOut := runBulkWorker(ctx, cmd, "cancelled-site", 10*time.Second, true, false, &mu)
+	elapsed := time.Since(start)
+
+	if timedOut {
+		t.Fatalf("expected timedOut=false on parent cancel")
+	}
+	if exitCode == 0 {
+		t.Errorf("expected non-zero exitCode on cancel, got 0")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("worker took %s to cancel", elapsed)
+	}
+}
+
+func TestSSHParsesSiteTimeout(t *testing.T) {
+	binPath := t.TempDir() + "/captaincore"
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	build.Dir = ".."
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build binary: %v\n%s", err, out)
+	}
+
+	cmd := exec.Command(binPath, "ssh", "anchorhost-production", "--site-timeout=5m", "--command=wp option get home", "--debug")
+	out, _ := cmd.CombinedOutput()
+	output := string(out)
+
+	if strings.Contains(output, "--site-timeout") {
+		t.Errorf("--site-timeout leaked into SSH command as passthrough flag:\n%s", output)
 	}
 }

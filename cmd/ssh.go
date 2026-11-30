@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/CaptainCore/captaincore/models"
 	"github.com/spf13/cobra"
@@ -45,6 +46,8 @@ Flags:
 		// Reset passthrough flags for this invocation
 		flagScriptPassthrough = nil
 		flagSSHTenant = ""
+		flagSiteTimeoutSet = false
+		flagSiteTimeout = 0
 
 		// Manual arg parsing since DisableFlagParsing is true
 		var targets []string
@@ -117,6 +120,25 @@ Flags:
 				if i < len(args) {
 					p, _ := strconv.Atoi(args[i])
 					flagParallel = p
+				}
+			case strings.HasPrefix(arg, "--site-timeout="):
+				if d, err := time.ParseDuration(strings.SplitN(arg, "=", 2)[1]); err == nil {
+					flagSiteTimeout = d
+					flagSiteTimeoutSet = true
+				} else {
+					fmt.Fprintf(os.Stderr, "Error: invalid --site-timeout value: %v\n", err)
+					os.Exit(1)
+				}
+			case arg == "--site-timeout":
+				i++
+				if i < len(args) {
+					if d, err := time.ParseDuration(args[i]); err == nil {
+						flagSiteTimeout = d
+						flagSiteTimeoutSet = true
+					} else {
+						fmt.Fprintf(os.Stderr, "Error: invalid --site-timeout value: %v\n", err)
+						os.Exit(1)
+					}
 				}
 			case arg == "--":
 				// Skip bare separator

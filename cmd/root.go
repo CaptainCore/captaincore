@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/CaptainCore/captaincore/config"
 	"github.com/CaptainCore/captaincore/models"
@@ -25,6 +26,8 @@ var captainID, cfgFile, flagTheme, flagPlugin, flagFile, flagLimit, flagEmail, f
 var flagSearchField string
 var flagCredentials, flagAccountID, flagSiteIDs string
 var flagParallel, flagRetry int
+var flagSiteTimeout time.Duration
+var flagSiteTimeoutSet bool
 
 var colorYellow = "\x1b[33;1m"
 var colorGreen = "\x1b[32;1m"
@@ -79,6 +82,7 @@ Use "{{.CommandPath}} [command] --help" for more information about a command.{{e
 	rootCmd.PersistentFlags().BoolVar(&flagFleet, "fleet", false, "Fleet mode")
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "~/.captaincore/config.json", "config file")
 	rootCmd.PersistentFlags().BoolVar(&flagLabel, "label", false, "Print colored site name headers in bulk mode")
+	rootCmd.PersistentFlags().DurationVar(&flagSiteTimeout, "site-timeout", 0, "Per-site timeout in bulk mode (e.g. 15m, 0 to disable)")
 }
 
 // initConfig reads in config file and ENV variables if set.
@@ -214,14 +218,17 @@ func resolveCommand(c *cobra.Command, args []string) {
 			}
 		}
 
+		siteTimeoutSet := flagSiteTimeoutSet || c.Flags().Changed("site-timeout") || rootCmd.PersistentFlags().Changed("site-timeout")
 		cfg := BulkConfig{
-			Command:   command,
-			Targets:   targets,
-			Flags:     collectBulkFlags(),
-			CaptainID: captainID,
-			Parallel:  flagParallel,
-			Label:     flagLabel,
-			Debug:     flagDebug,
+			Command:        command,
+			Targets:        targets,
+			Flags:          collectBulkFlags(),
+			CaptainID:      captainID,
+			Parallel:       flagParallel,
+			Label:          flagLabel,
+			Debug:          flagDebug,
+			SiteTimeout:    flagSiteTimeout,
+			SiteTimeoutSet: siteTimeoutSet,
 		}
 
 		if flagFleet {

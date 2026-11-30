@@ -1,16 +1,20 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/CaptainCore/captaincore/models"
@@ -18,13 +22,44 @@ import (
 
 // BulkConfig holds the configuration for a bulk execution run.
 type BulkConfig struct {
-	Command   string   // e.g., "ssh", "backup/generate"
-	Targets   []string // site names or @target groups
-	Flags     []string // pass-through flags as discrete strings
-	CaptainID string
-	Parallel  int
-	Label     bool
-	Debug     bool
+	Command        string        // e.g., "ssh", "backup/generate"
+	Targets        []string      // site names or @target groups
+	Flags          []string      // pass-through flags as discrete strings
+	CaptainID      string
+	Parallel       int
+	Label          bool
+	Debug          bool
+	SiteTimeout    time.Duration // per-site deadline; 0 means unlimited when SiteTimeoutSet is true
+	SiteTimeoutSet bool          // distinguishes explicit --site-timeout=0 from unset
+}
+
+const bulkTimeoutExitCode = 124
+
+var bulkKillGrace = 5 * time.Second
+
+// defaultSiteTimeout returns a conservative per-site deadline for bulk runs so
+// a single hung site cannot stall an entire fleet job indefinitely. Commands
+// that legitimately run for a long time on large sites (e.g. backup/generate)
+// stay unlimited unless --site-timeout is explicitly provided.
+func defaultSiteTimeout(command string) time.Duration {
+	switch command {
+	case "update":
+		return 20 * time.Minute
+	case "ssh", "sync-data", "quicksave/generate", "logs/archive":
+		return 15 * time.Minute
+	default:
+		return 0
+	}
+}
+
+func resolveSiteTimeout(cfg BulkConfig) time.Duration {
+	if cfg.SiteTimeoutSet {
+		if cfg.SiteTimeout < 0 {
+			return 0
+		}
+		return cfg.SiteTimeout
+	}
+	return defaultSiteTimeout(cfg.Command)
 }
 
 // bulkRunning is an in-process guard to prevent re-entry.
@@ -61,11 +96,19 @@ func runBulk(cfg BulkConfig) error {
 	}
 
 	summarizeCore := cfg.Command == "ssh" && bulkScriptName(cfg.Flags) == "update-core"
+	siteTimeout := resolveSiteTimeout(cfg)
 	started := time.Now()
-	fmt.Printf("Running '%s' on %d sites (parallel: %d)...\n", cfg.Command, len(sites), parallel)
+	if siteTimeout > 0 {
+		fmt.Printf("Running '%s' on %d sites (parallel: %d, site-timeout: %s)...\n", cfg.Command, len(sites), parallel, siteTimeout)
+	} else {
+		fmt.Printf("Running '%s' on %d sites (parallel: %d)...\n", cfg.Command, len(sites), parallel)
+	}
 	if summarizeCore {
 		fmt.Println("Core update mode: one line per site, email summary of failures at the end.")
 	}
+
+	parentCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
 
 	// Set up progress tracking
 	home, _ := os.UserHomeDir()
@@ -113,8 +156,17 @@ func runBulk(cfg BulkConfig) error {
 	var resultsMu sync.Mutex
 	results := make([]bulkSiteResult, 0, len(sites))
 
+dispatchLoop:
 	for _, site := range sites {
-		sem <- struct{}{}
+		select {
+		case <-parentCtx.Done():
+			break dispatchLoop
+		case sem <- struct{}{}:
+		}
+		if parentCtx.Err() != nil {
+			<-sem
+			break dispatchLoop
+		}
 		wg.Add(1)
 		go func(s string) {
 			defer wg.Done()
@@ -130,22 +182,7 @@ func runBulk(cfg BulkConfig) error {
 			cmd := exec.Command(binPath, args...)
 			cmd.Env = append(os.Environ(), "CC_BULK_RUNNING=true")
 
-			var output string
-			if summarizeCore {
-				raw, _ := cmd.CombinedOutput()
-				output = string(raw)
-			} else if cfg.Label {
-				runLabeledSite(cmd, s, &outputMu)
-			} else {
-				cmd.Stdout = os.Stdout
-				cmd.Stderr = os.Stderr
-				cmd.Run()
-			}
-
-			exitCode := 0
-			if cmd.ProcessState != nil && !cmd.ProcessState.Success() {
-				exitCode = cmd.ProcessState.ExitCode()
-			}
+			output, exitCode, timedOut := runBulkWorker(parentCtx, cmd, s, siteTimeout, summarizeCore, cfg.Label, &outputMu)
 
 			logMu.Lock()
 			f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0644)
@@ -157,6 +194,10 @@ func runBulk(cfg BulkConfig) error {
 
 			if summarizeCore {
 				res := parseUpdateCoreOutput(s, exitCode, output)
+				if timedOut && (res.Stage == "" || res.Stage == "ssh") {
+					res.Stage = "timeout"
+					res.Reason = fmt.Sprintf("exceeded %s site timeout", siteTimeout)
+				}
 				resultsMu.Lock()
 				results = append(results, res)
 				resultsMu.Unlock()
@@ -174,6 +215,10 @@ func runBulk(cfg BulkConfig) error {
 	}
 
 	wg.Wait()
+
+	if parentCtx.Err() != nil {
+		return fmt.Errorf("bulk operation cancelled")
+	}
 
 	if summarizeCore {
 		sort.Slice(results, func(i, j int) bool { return results[i].Site < results[j].Site })
@@ -194,13 +239,108 @@ func runBulk(cfg BulkConfig) error {
 	return nil
 }
 
+// runBulkWorker runs a single site command in its own process group so a
+// per-site timeout or parent cancellation kills the entire child tree
+// (e.g. bash -> captaincore ssh -> ssh) without affecting sibling workers.
+func runBulkWorker(parentCtx context.Context, cmd *exec.Cmd, site string, timeout time.Duration, capture bool, label bool, outputMu *sync.Mutex) (output string, exitCode int, timedOut bool) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	var buf bytes.Buffer
+	if capture || label {
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+	} else {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
+
+	if err := cmd.Start(); err != nil {
+		if outputMu != nil {
+			outputMu.Lock()
+			fmt.Fprintf(os.Stderr, "\033[31mError:\033[39m failed to start command for %s: %v\n", site, err)
+			outputMu.Unlock()
+		}
+		return "", 1, false
+	}
+
+	pgid := cmd.Process.Pid
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	var timer *time.Timer
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	var waitErr error
+	cancelled := false
+	select {
+	case waitErr = <-done:
+	case <-timeoutCh:
+		timedOut = true
+		killProcessGroup(pgid, bulkKillGrace, done)
+		if outputMu != nil {
+			outputMu.Lock()
+			fmt.Fprintf(os.Stderr, "\033[31mTimeout:\033[39m %s exceeded %s limit (killed)\n", site, timeout)
+			outputMu.Unlock()
+		}
+		exitCode = bulkTimeoutExitCode
+	case <-parentCtx.Done():
+		cancelled = true
+		killProcessGroup(pgid, bulkKillGrace, done)
+		exitCode = 143
+	}
+
+	if !timedOut && !cancelled && waitErr != nil {
+		if cmd.ProcessState != nil && !cmd.ProcessState.Success() {
+			exitCode = cmd.ProcessState.ExitCode()
+			if exitCode == 0 {
+				exitCode = 1
+			}
+		} else {
+			exitCode = 1
+		}
+	}
+
+	output = buf.String()
+	if label && !capture {
+		printLabeledOutput(output, site, outputMu)
+	}
+	return output, exitCode, timedOut
+}
+
+func killProcessGroup(pgid int, grace time.Duration, done <-chan error) {
+	if pgid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	if grace > 0 {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-done:
+			return
+		case <-t.C:
+		}
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	<-done
+}
+
 // runLabeledSite captures output from a site command and prints it with a
 // colored site header. Strips SSH MOTD/banners by extracting content between
 // output markers.
 func runLabeledSite(cmd *exec.Cmd, site string, mu *sync.Mutex) {
 	raw, _ := cmd.CombinedOutput()
-	output := string(raw)
+	printLabeledOutput(string(raw), site, mu)
+}
 
+func printLabeledOutput(output string, site string, mu *sync.Mutex) {
 	// Extract content between markers (strips SSH MOTD/banner)
 	const markerStart = "____CC_OUTPUT_START____"
 	const markerEnd = "____CC_OUTPUT_END____"
