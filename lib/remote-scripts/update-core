@@ -956,8 +956,20 @@ run_command() {
   fi
 
   wp core update-db --skip-plugins --skip-themes
+  # wp core update-db with --skip-plugins --skip-themes flushes rewrite_rules
+  # without plugin/theme CPTs registered, wiping custom routes. Rebuild them
+  # with plugins and themes loaded, or delete the option so the next HTTP
+  # request (including the loopback check below) regenerates them cleanly.
   if wp core is-installed --network --skip-plugins --skip-themes >/dev/null 2>&1; then
     wp core update-db --network --skip-plugins --skip-themes
+    while IFS= read -r subsite_url; do
+      [[ -n "$subsite_url" ]] || continue
+      wp --url="$subsite_url" rewrite flush >/dev/null 2>&1 \
+        || wp --url="$subsite_url" option delete rewrite_rules --skip-plugins --skip-themes >/dev/null 2>&1 || true
+    done < <(wp site list --field=url --skip-plugins --skip-themes 2>/dev/null)
+  else
+    wp rewrite flush >/dev/null 2>&1 \
+      || wp option delete rewrite_rules --skip-plugins --skip-themes >/dev/null 2>&1 || true
   fi
   wp cache flush --skip-themes >/dev/null 2>&1 || true
   wp kinsta cache purge --skip-plugins --skip-themes --all >/dev/null 2>&1 || true
