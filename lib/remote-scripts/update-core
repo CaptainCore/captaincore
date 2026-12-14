@@ -536,6 +536,12 @@ $body .= "define( 'CORE_PREVIEW', true );\n";
 // advanced-cache drop-in through a preinitialized hook instead of forcing
 // WP_CACHE. Closure: functions.php is not loaded when wp-settings asks.
 $body .= "\$GLOBALS['wp_filter']['enable_loading_advanced_cache_dropin'][PHP_INT_MAX][] = array( 'function' => static function () { return false; }, 'accepted_args' => 1 );\n";
+// Preview shares the live database, so never let a read-only probe mutate
+// rewrite_rules or captaincore_random_rewrite_flushed (which would otherwise
+// cause a later --skip-plugins --skip-themes command on live core to flush
+// rewrite_rules without plugin/theme CPTs registered).
+$body .= "\$GLOBALS['wp_filter']['pre_update_option_rewrite_rules'][PHP_INT_MAX][] = array( 'function' => static function ( \$v, \$old ) { return \$old; }, 'accepted_args' => 2 );\n";
+$body .= "\$GLOBALS['wp_filter']['pre_update_option_captaincore_random_rewrite_flushed'][PHP_INT_MAX][] = array( 'function' => static function ( \$v, \$old ) { return \$old; }, 'accepted_args' => 2 );\n";
 if ( $live_root !== '' ) {
 	$body .= "\$_SERVER['DOCUMENT_ROOT'] = " . var_export( $live_root, true ) . ";\n";
 }

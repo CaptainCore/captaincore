@@ -61,7 +61,7 @@ read -r -d '' build_mu_plugin << 'heredoc'
  * Plugin Name: CaptainCore Helper
  * Plugin URI: https://captaincore.io
  * Description: Collection of helper functions for CaptainCore
- * Version: 0.8.1
+ * Version: 0.8.2
  * Author: CaptainCore
  * Author URI: https://captaincore.io
  * Text Domain: captaincore-helper
@@ -352,11 +352,30 @@ class Helpers {
 		if ( ! function_exists( 'wp_is_random_content_redirect_enabled' ) ) {
 			return;
 		}
+		// Never flush rewrite rules under WP-CLI (which routinely runs with
+		// --skip-plugins --skip-themes while mu-plugins still load) or during
+		// a core-update preview probe (which shares the live database).
+		if ( ( defined( 'WP_CLI' ) && WP_CLI ) || ( defined( 'CORE_PREVIEW' ) && CORE_PREVIEW ) ) {
+			return;
+		}
 		$version = get_bloginfo( 'version' );
 		if ( get_option( 'captaincore_random_rewrite_flushed' ) === $version ) {
 			return;
 		}
-		flush_rewrite_rules( false );
+		// Only flush when stored rules actually contain a random redirect route.
+		$rules      = get_option( 'rewrite_rules' );
+		$has_random = false;
+		if ( is_array( $rules ) ) {
+			foreach ( $rules as $target ) {
+				if ( is_string( $target ) && strpos( $target, 'random=1' ) !== false ) {
+					$has_random = true;
+					break;
+				}
+			}
+		}
+		if ( $has_random ) {
+			flush_rewrite_rules( false );
+		}
 		update_option( 'captaincore_random_rewrite_flushed', $version, true );
 	}
 
@@ -8725,6 +8744,12 @@ captaincore ssh <site> --script=deploy-helper
 ```
 
 ## Changelog
+
+### 0.8.2 — 2026-12-14
+- Helpers: skip `maybe_flush_random_rewrite_rules()` under `WP_CLI` and
+  `CORE_PREVIEW`, and only flush when `rewrite_rules` actually contains a
+  `random=1` route. Prevents `--skip-plugins --skip-themes` CLI commands
+  after a core-update preview probe from wiping plugin/theme CPT routes.
 
 ### 0.8.1 — 2026-11-23
 - MagicLogin: also hook `login_init` (priority 1) and preserve `https://` when
