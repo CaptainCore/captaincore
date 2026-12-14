@@ -2190,8 +2190,46 @@ mu_plugin_files+="}"
 echo "mu_plugin_files:${mu_plugin_files}"
 popd > /dev/null 2>&1
 
-# Filtered plugin list (with plugin code running) for hidden_plugins diff
-wp plugin list --field=name --skip-themes --skip-packages 2>/dev/null > "$tmpdir/filtered_plugins.txt"
+# Filtered plugin list (with plugin + theme code running) for hidden_plugins diff.
+# Uses eval-file instead of `wp plugin list` to avoid WP_CLI\Context\Admin firing
+# admin_init / wp_update_plugins() while still defining WP_ADMIN so is_admin()-gated
+# all_plugins filters register, and disables WP_Fatal_Error_Handler so broken code
+# never triggers Recovery Mode emails during daily sync-data.
+wp_full_cmd=(wp)
+wp_bin=$(command -v wp 2>/dev/null)
+if [[ -n "$wp_bin" && -f "$wp_bin" ]] && command -v php >/dev/null 2>&1; then
+    cur_mem=$(php -r '$m = ini_get("memory_limit"); if ($m === "" || $m === "-1") { echo -1; } else { $u = strtolower(substr($m, -1)); $v = (int)$m; echo $u === "g" ? $v*1024 : ($u === "m" ? $v : ($u === "k" ? (int)($v/1024) : (int)($v/1048576))); }' 2>/dev/null)
+    if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 512 ) ]]; then
+        if php -d memory_limit=512M "$wp_bin" --version >/dev/null 2>&1; then
+            wp_full_cmd=(php -d memory_limit=512M "$wp_bin")
+        fi
+    fi
+fi
+
+"${wp_full_cmd[@]}" eval-file - --skip-packages \
+    --exec="if(!defined('WP_ADMIN')){define('WP_ADMIN',true);}if(!defined('WP_DISABLE_FATAL_ERROR_HANDLER')){define('WP_DISABLE_FATAL_ERROR_HANDLER',true);}define('CC_FILTERED_FILE','$tmpdir/filtered_plugins.txt');" \
+    >/dev/null 2>&1 << 'FILTEREDEOF'
+<?php
+if ( ! function_exists( 'get_plugins' ) ) {
+    require_once ABSPATH . 'wp-admin/includes/plugin.php';
+}
+$out = [];
+$filtered = apply_filters( 'all_plugins', get_plugins() );
+if ( is_array( $filtered ) ) {
+    foreach ( array_keys( $filtered ) as $file ) {
+        $out[] = strpos( $file, '/' ) !== false ? dirname( $file ) : basename( $file, '.php' );
+    }
+}
+foreach ( array_keys( get_mu_plugins() ) as $file ) {
+    $out[] = strpos( $file, '/' ) !== false ? dirname( $file ) : basename( $file, '.php' );
+}
+foreach ( array_keys( get_dropins() ) as $file ) {
+    $out[] = basename( $file, '.php' );
+}
+if ( ! empty( $out ) && defined( 'CC_FILTERED_FILE' ) && CC_FILTERED_FILE !== '' ) {
+    file_put_contents( CC_FILTERED_FILE, implode( "\n", $out ) . "\n" );
+}
+FILTEREDEOF
 ) > "$tmpdir/w4.out" &
 pid4=$!
 

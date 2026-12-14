@@ -56,6 +56,20 @@ done
 # Store current path
 home_directory=$(pwd)
 
+# Use an explicit 512M memory limit when PHP CLI defaults to unlimited (-1) or < 512M.
+# Some themes compare numeric ini_get("memory_limit") against 256 and downgrade -1 to 256M,
+# causing OOM fatals during WP-CLI updates.
+WP_CMD=(wp)
+wp_bin=$(command -v wp 2>/dev/null)
+if [[ -n "$wp_bin" && -f "$wp_bin" ]] && command -v php >/dev/null 2>&1; then
+  cur_mem=$(php -r '$m = ini_get("memory_limit"); if ($m === "" || $m === "-1") { echo -1; } else { $u = strtolower(substr($m, -1)); $v = (int)$m; echo $u === "g" ? $v*1024 : ($u === "m" ? $v : ($u === "k" ? (int)($v/1024) : (int)($v/1048576))); }' 2>/dev/null)
+  if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 512 ) ]]; then
+    if php -d memory_limit=512M "$wp_bin" --version >/dev/null 2>&1; then
+      WP_CMD=(php -d memory_limit=512M "$wp_bin")
+    fi
+  fi
+fi
+
 # Portable timeout wrapper with SIGKILL fallback (-k 15) when supported
 HAS_TIMEOUT=""
 HAS_TIMEOUT_KILL=""
@@ -104,7 +118,7 @@ maintenance_active=""
 cleanup_maintenance() {
   if [[ "$maintenance_active" == "true" ]]; then
     maintenance_active=""
-    run_silent_with_timeout 30 wp maintenance-mode deactivate --skip-plugins --skip-themes || true
+    run_silent_with_timeout 30 "${WP_CMD[@]}" maintenance-mode deactivate --skip-plugins --skip-themes || true
   fi
 }
 trap cleanup_maintenance EXIT INT TERM
@@ -112,13 +126,13 @@ trap cleanup_maintenance EXIT INT TERM
 run_command() {
 
   [[ "$debug" == "true" ]] && echo "[debug] Activating maintenance mode..."
-  run_silent_with_timeout 30 wp maintenance-mode activate --skip-plugins --skip-themes || true
+  run_silent_with_timeout 30 "${WP_CMD[@]}" maintenance-mode activate --skip-plugins --skip-themes || true
   maintenance_active="true"
 
   [[ "$debug" == "true" ]] && echo "[debug] Checking Newspaper theme..."
-  if run_silent_with_timeout 30 wp theme is-active Newspaper; then
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" theme is-active Newspaper; then
     required_theme_plugins=()
-    active_plugins=( $( run_with_timeout 60 wp plugin list --field=name ) )
+    active_plugins=( $( run_with_timeout 60 "${WP_CMD[@]}" plugin list --field=name ) )
     for slug in ${active_plugins[@]}; do
       if [[ "$slug" == "td-"* ]]; then
         required_theme_plugins+=( $slug )
@@ -135,109 +149,109 @@ if ( version_compare( \$theme_version, \$theme_version_to_check, "<" ) ) {
 }
 heredoc
     # Run Newspaper theme update if found
-    command=$( echo -n "$php_code" | run_with_timeout 60 wp eval-file - )
+    command=$( echo -n "$php_code" | run_with_timeout 60 "${WP_CMD[@]}" eval-file - )
     if [[ "$command" != "" ]]; then
-      run_silent_with_timeout 120 wp $command || true
+      run_silent_with_timeout 120 "${WP_CMD[@]}" $command || true
     fi
   fi
 
   # Per-step timeouts prevent zombie processes from hung update servers or DB migrations
   [[ "$debug" == "true" ]] && echo "[debug] Updating themes..."
   if [[ $exclude_themes == "" ]]; then
-    run_with_timeout 300 wp theme update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login
+    run_with_timeout 300 "${WP_CMD[@]}" theme update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login
   else
-    run_with_timeout 300 wp theme update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_themes --skip-plugins=wps-hide-login
+    run_with_timeout 300 "${WP_CMD[@]}" theme update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_themes --skip-plugins=wps-hide-login
   fi
   [[ "$debug" == "true" ]] && echo "[debug] Updating plugins..."
   if [[ $exclude_plugins == "" ]]; then
-    run_with_timeout 300 wp plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login
-    run_silent_with_timeout 60 wp cache flush || true
-    run_silent_with_timeout 60 wp plugin list || true
+    run_with_timeout 300 "${WP_CMD[@]}" plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login
+    run_silent_with_timeout 60 "${WP_CMD[@]}" cache flush || true
+    run_silent_with_timeout 60 "${WP_CMD[@]}" plugin list || true
     [[ "$debug" == "true" ]] && echo "[debug] Running second plugin update pass..."
-    run_silent_with_timeout 120 wp plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login || true
+    run_silent_with_timeout 120 "${WP_CMD[@]}" plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --skip-plugins=wps-hide-login || true
   else
-    run_with_timeout 300 wp plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_plugins --skip-plugins=wps-hide-login
-    run_silent_with_timeout 60 wp cache flush || true
-    run_silent_with_timeout 60 wp plugin list || true
+    run_with_timeout 300 "${WP_CMD[@]}" plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_plugins --skip-plugins=wps-hide-login
+    run_silent_with_timeout 60 "${WP_CMD[@]}" cache flush || true
+    run_silent_with_timeout 60 "${WP_CMD[@]}" plugin list || true
     [[ "$debug" == "true" ]] && echo "[debug] Running second plugin update pass..."
-    run_silent_with_timeout 120 wp plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_plugins --skip-plugins=wps-hide-login || true
+    run_silent_with_timeout 120 "${WP_CMD[@]}" plugin update ${flags[@]} --exec="define( 'WP_ADMIN', true );" --exclude=$exclude_plugins --skip-plugins=wps-hide-login || true
   fi
 
   # Handle WooCommerce database updates if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking WooCommerce..."
-  if run_silent_with_timeout 30 wp plugin is-installed woocommerce --skip-plugins --skip-themes; then
-    run_silent_with_timeout 120 wp wc update || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed woocommerce --skip-plugins --skip-themes; then
+    run_silent_with_timeout 120 "${WP_CMD[@]}" wc update || true
     # Handle WooCommerce database updates on multisite if installed
-    if run_silent_with_timeout 30 wp core is-installed --network; then
-      for site_id in $( run_with_timeout 30 wp site list --field=blog_id ); do
-        site_url=$( run_with_timeout 30 wp site list --field=url --blog_id=${site_id} )
-        if run_silent_with_timeout 30 wp plugin is-active woocommerce --url=$site_url; then
-          run_silent_with_timeout 120 wp wc update --url=${site_url} || true
+    if run_silent_with_timeout 30 "${WP_CMD[@]}" core is-installed --network; then
+      for site_id in $( run_with_timeout 30 "${WP_CMD[@]}" site list --field=blog_id ); do
+        site_url=$( run_with_timeout 30 "${WP_CMD[@]}" site list --field=url --blog_id=${site_id} )
+        if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-active woocommerce --url=$site_url; then
+          run_silent_with_timeout 120 "${WP_CMD[@]}" wc update --url=${site_url} || true
         fi
       done
     fi
   fi
 
   [[ "$debug" == "true" ]] && echo "[debug] Checking Newspaper theme plugins..."
-  if run_silent_with_timeout 30 wp theme is-active Newspaper; then
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" theme is-active Newspaper; then
     for slug in ${required_theme_plugins[@]}; do
       command="\$key = array_search( \"$slug\", array_column( tagdiv_global::\$theme_plugins_list, \"slug\" ) ); echo tagdiv_global::\$theme_plugins_list[\$key][\"source\"];";
-      source_url=$( run_with_timeout 60 wp eval "$command" --skip-plugins )
+      source_url=$( run_with_timeout 60 "${WP_CMD[@]}" eval "$command" --skip-plugins )
       if [[ -n "$source_url" ]]; then
-        run_silent_with_timeout 120 wp plugin install "$source_url" --force --activate || true
+        run_silent_with_timeout 120 "${WP_CMD[@]}" plugin install "$source_url" --force --activate || true
       fi
     done
   fi
 
   # Handle AdRotate Professional database updates if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking AdRotate Pro..."
-  if run_silent_with_timeout 30 wp plugin is-installed adrotate-pro --skip-plugins --skip-themes; then
-    run_silent_with_timeout 120 wp eval "adrotate_check_upgrade();" || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed adrotate-pro --skip-plugins --skip-themes; then
+    run_silent_with_timeout 120 "${WP_CMD[@]}" eval "adrotate_check_upgrade();" || true
   fi
 
   # Purge Autoptimize cache if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking Autoptimize..."
-  if run_silent_with_timeout 30 wp plugin is-installed autoptimize --skip-plugins --skip-themes; then
-    run_silent_with_timeout 60 wp autoptimize clear || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed autoptimize --skip-plugins --skip-themes; then
+    run_silent_with_timeout 60 "${WP_CMD[@]}" autoptimize clear || true
   fi
 
   # Handle Elementor database updates if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking Elementor..."
-  if run_silent_with_timeout 30 wp plugin is-installed elementor --skip-plugins --skip-themes; then
-    run_silent_with_timeout 120 wp elementor update db || true
-    run_silent_with_timeout 60 wp elementor flush_css || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed elementor --skip-plugins --skip-themes; then
+    run_silent_with_timeout 120 "${WP_CMD[@]}" elementor update db || true
+    run_silent_with_timeout 60 "${WP_CMD[@]}" elementor flush_css || true
     # Handle Elementor database updates on multisite if installed
-    if run_silent_with_timeout 30 wp core is-installed --network; then
-      run_silent_with_timeout 120 wp elementor update db --network || true
+    if run_silent_with_timeout 30 "${WP_CMD[@]}" core is-installed --network; then
+      run_silent_with_timeout 120 "${WP_CMD[@]}" elementor update db --network || true
     fi
   fi
 
   # Handle Elementor Pro database updates if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking Elementor Pro..."
-  if run_silent_with_timeout 30 wp plugin is-installed elementor-pro --skip-plugins --skip-themes; then
-    run_silent_with_timeout 120 wp elementor-pro update db || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed elementor-pro --skip-plugins --skip-themes; then
+    run_silent_with_timeout 120 "${WP_CMD[@]}" elementor-pro update db || true
     # Handle Elementor Pro database updates on multisite if installed
-    if run_silent_with_timeout 30 wp core is-installed --network; then
-      run_silent_with_timeout 120 wp elementor-pro update db --network || true
+    if run_silent_with_timeout 30 "${WP_CMD[@]}" core is-installed --network; then
+      run_silent_with_timeout 120 "${WP_CMD[@]}" elementor-pro update db --network || true
     fi
   fi
 
   # Handle redirection database updates if installed
   [[ "$debug" == "true" ]] && echo "[debug] Checking Redirection..."
-  if run_silent_with_timeout 30 wp plugin is-installed redirection --skip-plugins --skip-themes; then
-    run_silent_with_timeout 120 wp redirection database upgrade || true
+  if run_silent_with_timeout 30 "${WP_CMD[@]}" plugin is-installed redirection --skip-plugins --skip-themes; then
+    run_silent_with_timeout 120 "${WP_CMD[@]}" redirection database upgrade || true
   fi
   [[ "$debug" == "true" ]] && echo "[debug] Flushing cache..."
-  run_silent_with_timeout 60 wp cache flush || true
+  run_silent_with_timeout 60 "${WP_CMD[@]}" cache flush || true
   if [[ $provider == "kinsta" ]]; then
-    run_silent_with_timeout 60 wp kinsta cache purge --all || true
+    run_silent_with_timeout 60 "${WP_CMD[@]}" kinsta cache purge --all || true
   fi
 
   # Update language packs
   [[ "$debug" == "true" ]] && echo "[debug] Updating language packs..."
-  run_silent_with_timeout 60 wp language core update || true
-  run_silent_with_timeout 60 wp language plugin update --all || true
-  run_silent_with_timeout 60 wp language theme update --all || true
+  run_silent_with_timeout 60 "${WP_CMD[@]}" language core update || true
+  run_silent_with_timeout 60 "${WP_CMD[@]}" language plugin update --all || true
+  run_silent_with_timeout 60 "${WP_CMD[@]}" language theme update --all || true
 
   [[ "$debug" == "true" ]] && echo "[debug] Deactivating maintenance mode..."
   cleanup_maintenance
