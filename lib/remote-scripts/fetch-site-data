@@ -214,6 +214,22 @@ $run_multi_probe = function ( $fn, $defaults ) use ( $emit ) {
     $emit( 'subsite_count', is_multisite() ? (string) (int) get_sites( [ 'count' => true, 'number' => 0 ] ) : '' );
     $emit( 'default_role', (string) get_option( 'default_role', '' ) );
     $emit( 'registration', is_multisite() ? (string) get_site_option( 'registration', '' ) : (string) get_option( 'users_can_register', '0' ) );
+    $fathom_live = get_site_option( 'captaincore_fathom', null );
+    if ( is_array( $fathom_live ) ) {
+        $fathom_norm = [];
+        foreach ( $fathom_live as $entry ) {
+            if ( is_array( $entry ) ) {
+                $code   = trim( (string) ( $entry['code'] ?? '' ) );
+                $domain = trim( (string) ( $entry['domain'] ?? '' ) );
+                if ( $code !== '' || $domain !== '' ) {
+                    $fathom_norm[] = [ 'code' => $code, 'domain' => $domain ];
+                }
+            }
+        }
+        $emit( 'fathom_live', json_encode( $fathom_norm, JSON_UNESCAPED_SLASHES ) );
+    } else {
+        $emit( 'fathom_live', 'null' );
+    }
     $emit( 'token', defined( 'AUTH_KEY' ) ? md5( AUTH_KEY ) : '' );
 
     $db_size = (int) $wpdb->get_var( "SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.TABLES WHERE table_schema = DATABASE()" );
