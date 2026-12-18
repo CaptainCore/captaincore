@@ -49,7 +49,7 @@ var launchRecover = launchMonitorRecover
 
 var monitorRecoverAttempt, monitorRecoverFailedChecks, monitorRecoverWait int
 var monitorRecoverURL, monitorRecoverHTTPCode, monitorRecoverError string
-var monitorRecoverDryRun bool
+var monitorRecoverDryRun, monitorRecoverPHPProbe bool
 
 // monitorQueueRecoveries picks failing sites that are due an attempt, records
 // the attempt in monitor.json and launches `monitor recover` for each in the
@@ -133,6 +133,9 @@ func launchMonitorRecover(r MonitorRecord, logsPath string) error {
 		"--http-code=" + r.HTTPCode,
 		"--error=" + r.Error,
 		"--captain-id=" + captainID,
+	}
+	if r.ProbeType == "php" {
+		args = append(args, "--php-probe")
 	}
 	c := exec.Command(exe, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -223,11 +226,16 @@ func monitorRecoverNative(cmd *cobra.Command, args []string) {
 		}
 		probe["ssh_error"] = detail
 	}
-	fmt.Printf("Probe: ssh_ok=%v busy_workers=%s max_workers=%s load_1=%s\n", sshOK, probe["busy_workers"], probe["max_workers"], probe["load_1"])
+	fmt.Printf("Probe: ssh_ok=%v busy_workers=%s max_workers=%s load_1=%s req_per_sec=%s top_path=%s worker_conns=%s\n",
+		sshOK, probe["busy_workers"], probe["max_workers"], probe["load_1"], probe["access_req_per_sec"], probe["access_top_path"], probe["error_worker_conns"])
 
 	// 2. Report it. The Manager decides whether a restart is justified.
 	client := newAPIClient(system, captain)
 	adminEmail := getVarString(captain, "captaincore_admin_email")
+	probeType := ""
+	if monitorRecoverPHPProbe {
+		probeType = "php"
+	}
 	resp, err := client.Post("monitor-recovery-start", map[string]interface{}{
 		"site_id":     site.SiteID,
 		"environment": env.Environment,
@@ -235,6 +243,7 @@ func monitorRecoverNative(cmd *cobra.Command, args []string) {
 			"url":           url,
 			"http_code":     monitorRecoverHTTPCode,
 			"error":         monitorRecoverError,
+			"probe_type":    probeType,
 			"failed_checks": monitorRecoverFailedChecks,
 			"attempt":       attempt,
 			"ssh_ok":        sshOK,
@@ -269,7 +278,11 @@ func monitorRecoverNative(cmd *cobra.Command, args []string) {
 	var after MonitorCheckResult
 	restored := false
 	for i := 1; i <= 3; i++ {
-		after = monitorCheckSingle(url, name, 60*time.Second, sharedTransport)
+		if monitorRecoverPHPProbe {
+			after = monitorCheckPHPProbe(url, name, 60*time.Second, sharedTransport)
+		} else {
+			after = monitorCheckSingle(url, name, 60*time.Second, sharedTransport)
+		}
 		if after.HTMLValid != "false" && (after.HTTPCode == "200" || after.HTTPCode == "301") {
 			restored = true
 			break
@@ -330,4 +343,5 @@ func init() {
 	monitorRecoverCmd.Flags().StringVar(&monitorRecoverError, "error", "", "Error the monitor saw")
 	monitorRecoverCmd.Flags().IntVar(&monitorRecoverWait, "wait", 45, "Seconds to wait after a restart before re-checking")
 	monitorRecoverCmd.Flags().BoolVar(&monitorRecoverDryRun, "dry-run", false, "Probe and report, but never restart")
+	monitorRecoverCmd.Flags().BoolVar(&monitorRecoverPHPProbe, "php-probe", false, "Re-check using the uncached PHP probe instead of GET /")
 }

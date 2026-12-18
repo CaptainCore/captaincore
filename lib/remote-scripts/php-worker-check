@@ -68,6 +68,120 @@ fpm_master_started=$(ps -eo lstart=,args= 2>/dev/null | grep '[p]hp-fpm: master'
 read -r load_1 load_5 load_15 _ < /proc/loadavg
 cpus=$(nproc 2>/dev/null)
 
+# Lightweight traffic & bot-flood snapshot from the last 200 log lines only
+# (constant-time even on multi-hundred-MB logs during an active flood).
+access_log=""
+for candidate in "$HOME/logs/access.log" "$(dirname "$PWD")/logs/access.log" "$PWD/../logs/access.log"; do
+  if [[ -r "$candidate" ]]; then
+    access_log="$candidate"
+    break
+  fi
+done
+error_log=""
+for candidate in "$HOME/logs/error.log" "$(dirname "$PWD")/logs/error.log" "$PWD/../logs/error.log"; do
+  if [[ -r "$candidate" ]]; then
+    error_log="$candidate"
+    break
+  fi
+done
+
+access_sample_count=0
+access_sample_seconds=0
+access_req_per_sec="0.0"
+access_unique_ips=0
+access_top_path=""
+access_top_path_pct=0
+access_5xx_count=0
+error_worker_conns=0
+
+if [[ -n "$access_log" ]]; then
+  sample_tmp=$(mktemp)
+  tail -n 200 "$access_log" 2>/dev/null > "$sample_tmp"
+  access_sample_count=$(wc -l < "$sample_tmp" | tr -dc '0-9')
+  if (( access_sample_count > 1 )); then
+    # Parse first & last nginx timestamps ([17/Dec/2026:20:52:34 +0000])
+    parse_ts() {
+      local raw ts
+      raw=$(sed -n 's/.*\[\([0-9][0-9]\/[A-Za-z][A-Za-z][A-Za-z]\/[0-9]\{4\}:[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\).*/\1/p' <<< "$1" | head -1)
+      [[ -z "$raw" ]] && return 1
+      ts=$(echo "$raw" | sed 's|/| |g; s|:| |')
+      date -d "$ts" +%s 2>/dev/null
+    }
+    first_ts=$(parse_ts "$(head -1 "$sample_tmp")")
+    last_ts=$(parse_ts "$(tail -1 "$sample_tmp")")
+    if [[ -n "$first_ts" && -n "$last_ts" ]] && (( last_ts >= first_ts )); then
+      access_sample_seconds=$(( last_ts - first_ts ))
+      # Avoid div-by-zero when all 200 hits landed inside 1 second
+      denom=$(( access_sample_seconds > 0 ? access_sample_seconds : 1 ))
+      access_req_per_sec=$(awk -v n="$access_sample_count" -v d="$denom" 'BEGIN { printf "%.1f", n / d }')
+    fi
+
+    # Extract unique IPs, top path (query stripped), and 5xx count across both
+    # Kinsta format (`host ip [ts] GET "/path" HTTP/2.0 500`) and standard
+    # combined format (`ip - - [ts] "GET /path HTTP/2.0" 500`).
+    IFS=$'\t' read -r access_unique_ips access_top_path_pct access_5xx_count access_top_path < <(awk '
+      {
+        n++
+        # IP: first IPv4 or IPv6-like token before the [timestamp]
+        pre = $0
+        sub(/\[.*/, "", pre)
+        m = split(pre, a, /[[:space:]]+/)
+        ip = ""
+        for (i = 1; i <= m; i++) {
+          if (a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || a[i] ~ /^[0-9a-fA-F:]+:[0-9a-fA-F:]+$/) {
+            ip = a[i]
+            break
+          }
+        }
+        if (ip != "") ips[ip] = 1
+
+        # Request path (strip query string)
+        path = ""
+        if (match($0, /"[A-Z]+ [^" ]+/)) {
+          # Standard combined: "GET /path?q HTTP/2.0"
+          s = substr($0, RSTART + 1, RLENGTH - 1)
+          sub(/^[A-Z]+ /, "", s)
+          path = s
+        } else if (match($0, /[A-Z]+ "[^"]+"/)) {
+          # Kinsta: GET "/path?q" HTTP/2.0
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^[A-Z]+ "/, "", s)
+          sub(/"$/, "", s)
+          path = s
+        }
+        sub(/\?.*/, "", path)
+        if (path != "") paths[path]++
+
+        # Status code after HTTP/x.x
+        if (match($0, /HTTP\/[0-9.]+"?[[:space:]]+[0-9]{3}/)) {
+          st = substr($0, RSTART, RLENGTH)
+          sub(/^.*[[:space:]]+/, "", st)
+          if (st ~ /^5[0-9][0-9]$/) err5++
+        }
+      }
+      END {
+        top_p = ""; top_c = 0
+        for (p in paths) {
+          if (paths[p] > top_c) { top_c = paths[p]; top_p = p }
+        }
+        pct = (n > 0) ? int((top_c * 100) / n) : 0
+        gsub(/[\r\n\t]/, "", top_p)
+        if (length(top_p) > 120) top_p = substr(top_p, 1, 120)
+        printf "%d\t%d\t%d\t%s\n", length(ips), pct, err5 + 0, top_p
+      }
+    ' "$sample_tmp")
+    access_unique_ips=${access_unique_ips:-0}
+    access_top_path_pct=${access_top_path_pct:-0}
+    access_5xx_count=${access_5xx_count:-0}
+  fi
+  rm -f "$sample_tmp"
+fi
+
+if [[ -n "$error_log" ]]; then
+  error_worker_conns=$(tail -n 200 "$error_log" 2>/dev/null | grep -c 'worker_connections are not enough' || true)
+  error_worker_conns=${error_worker_conns:-0}
+fi
+
 echo "php_version:${php_version}"
 echo "pm:${pm_mode}"
 echo "max_workers:${max_workers}"
@@ -81,4 +195,12 @@ echo "load_1:${load_1}"
 echo "load_5:${load_5}"
 echo "load_15:${load_15}"
 echo "cpus:${cpus}"
+echo "access_sample_count:${access_sample_count}"
+echo "access_sample_seconds:${access_sample_seconds}"
+echo "access_req_per_sec:${access_req_per_sec}"
+echo "access_unique_ips:${access_unique_ips}"
+echo "access_top_path:${access_top_path}"
+echo "access_top_path_pct:${access_top_path_pct}"
+echo "access_5xx_count:${access_5xx_count}"
+echo "error_worker_conns:${error_worker_conns}"
 echo "probe:ok"

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ type MonitorCheckResult struct {
 	Name         string `json:"name"`
 	HTMLValid    string `json:"html_valid"`
 	Error        string `json:"error,omitempty"`
+	ProbeType    string `json:"probe_type,omitempty"`
 }
 
 // sharedTransport is a shared HTTP transport for all monitor checks.
@@ -169,6 +172,108 @@ func doHTTPCheck(url, name string, timeout time.Duration, transport *http.Transp
 		result.HTMLValid = "true"
 	}
 
+	return result
+}
+
+// buildPHPProbeURL builds the uncached admin-ajax ping URL for a site's home URL.
+func buildPHPProbeURL(homeURL string) string {
+	u, err := url.Parse(strings.TrimSpace(homeURL))
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(strings.TrimSpace(homeURL), "/") + "/wp-admin/admin-ajax.php?action=captaincore_ping"
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.Path = strings.TrimRight(u.Path, "/") + "/wp-admin/admin-ajax.php"
+	u.RawQuery = "action=captaincore_ping"
+	return u.String()
+}
+
+// monitorCheckPHPProbe performs a lightweight uncached PHP-FPM check against
+// /wp-admin/admin-ajax.php?action=captaincore_ping with X-CaptainCore-Probe: 1.
+//
+// Sites with captaincore-helper 0.8.3+ exit immediately before plugins, theme,
+// or DB queries run (HTTP 200, X-CaptainCore-Ping: ok, body "ok"). Older sites
+// return WordPress's standard admin-ajax 400 "0" (or 200 "0"), which still
+// proves Nginx -> PHP-FPM has a free worker. Sites that intentionally block or
+// hide admin-ajax (401/403/404/405/429/etc.) are treated as healthy/skipped to
+// avoid false alerts; only 5xx server/gateway errors and transport/timeout
+// failures (000) fail the probe.
+func monitorCheckPHPProbe(homeURL, name string, timeout time.Duration, transport *http.Transport) MonitorCheckResult {
+	if timeout == 0 {
+		timeout = 15 * time.Second
+	}
+	if transport == nil {
+		transport = sharedTransport
+	}
+
+	probeURL := buildPHPProbeURL(homeURL)
+	originalProbeURL := probeURL
+	upgraded := false
+	if strings.HasPrefix(probeURL, "http://") {
+		probeURL = "https://" + strings.TrimPrefix(probeURL, "http://")
+		upgraded = true
+	}
+
+	result := doPHPProbeCheck(probeURL, homeURL, name, timeout, transport)
+	if upgraded && result.HTTPCode == "000" {
+		result = doPHPProbeCheck(originalProbeURL, homeURL, name, timeout, transport)
+	}
+	return result
+}
+
+func doPHPProbeCheck(probeURL, homeURL, name string, timeout time.Duration, transport *http.Transport) MonitorCheckResult {
+	result := MonitorCheckResult{
+		URL:          homeURL,
+		Name:         name,
+		HTTPCode:     "000",
+		HTMLValid:    "true",
+		NumRedirects: "0",
+		ProbeType:    "php",
+	}
+
+	redirectCount := 0
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			redirectCount++
+			return nil
+		},
+		Transport: transport,
+	}
+
+	req, err := http.NewRequest("GET", probeURL, nil)
+	if err != nil {
+		result.Error = "PHP probe failed (homepage cached 200): " + err.Error()
+		return result
+	}
+	req.Header.Set("User-Agent", "captaincore/1.0 (CaptainCore Health Check by CaptainCore.io)")
+	req.Header.Set("X-CaptainCore-Probe", "1")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		result.NumRedirects = fmt.Sprintf("%d", redirectCount)
+		result.Error = "PHP probe failed (homepage cached 200): " + err.Error()
+		return result
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	result.NumRedirects = fmt.Sprintf("%d", redirectCount)
+
+	// Only 5xx responses indicate origin/PHP-FPM failure. Fast-path 200 ok,
+	// legacy WP admin-ajax 400 "0", and 4xx access restrictions all pass so
+	// sites that block admin-ajax never false-alert.
+	if resp.StatusCode >= 500 {
+		result.HTTPCode = fmt.Sprintf("%d", resp.StatusCode)
+		result.Error = fmt.Sprintf("PHP probe failed (homepage cached 200): admin-ajax.php returned HTTP %d", resp.StatusCode)
+		return result
+	}
+
+	result.HTTPCode = "200"
+	result.HTMLValid = "true"
 	return result
 }
 

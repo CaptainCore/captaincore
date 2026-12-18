@@ -61,7 +61,7 @@ read -r -d '' build_mu_plugin << 'heredoc'
  * Plugin Name: CaptainCore Helper
  * Plugin URI: https://captaincore.io
  * Description: Collection of helper functions for CaptainCore
- * Version: 0.8.2
+ * Version: 0.8.3
  * Author: CaptainCore
  * Author URI: https://captaincore.io
  * Text Domain: captaincore-helper
@@ -72,6 +72,27 @@ namespace CaptainCore;
 // Ensure WordPress functions are available.
 if ( ! defined( 'ABSPATH' ) ) {
 	exit; // Exit if accessed directly.
+}
+
+// Lightweight uncached PHP-FPM health probe for CaptainCore's uptime monitor.
+// Runs before active plugins, themes, or database queries so the monitor can
+// prove Nginx -> PHP-FPM has a free worker even when the public homepage is
+// masked by full-page cache.
+if (
+	! defined( 'WP_CLI' )
+	&& ! empty( $_SERVER['HTTP_X_CAPTAINCORE_PROBE'] )
+	&& isset( $_GET['action'] )
+	&& $_GET['action'] === 'captaincore_ping'
+	&& ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'GET'
+) {
+	if ( ! headers_sent() ) {
+		header( 'Content-Type: text/plain; charset=utf-8' );
+		header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
+		header( 'X-CaptainCore-Ping: ok' );
+		http_response_code( 200 );
+	}
+	echo 'ok';
+	exit;
 }
 
 
@@ -8744,6 +8765,12 @@ captaincore ssh <site> --script=deploy-helper
 ```
 
 ## Changelog
+
+### 0.8.3 — 2026-12-18
+- Add lightweight uncached PHP-FPM health probe (`GET /wp-admin/admin-ajax.php?action=captaincore_ping`
+  with `X-CaptainCore-Probe: 1`). Exits early before active plugins, themes, or
+  database queries run so CaptainCore's uptime monitor can detect PHP worker
+  saturation even when the public homepage is served from full-page cache.
 
 ### 0.8.2 — 2026-12-14
 - Helpers: skip `maybe_flush_random_rewrite_rules()` under `WP_CLI` and

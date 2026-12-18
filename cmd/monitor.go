@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math/rand"
 	"net/http"
 	"os"
@@ -34,8 +35,9 @@ type MonitorRecord struct {
 	CreatedAt   int64  `json:"created_at"`
 	UpdatedAt   int64  `json:"updated_at"`
 	// Auto-recovery bookkeeping for this outage (see monitor_recover.go).
-	RecoveryAttempts int   `json:"recovery_attempts,omitempty"`
-	LastRecoveryAt   int64 `json:"last_recovery_at,omitempty"`
+	RecoveryAttempts int    `json:"recovery_attempts,omitempty"`
+	LastRecoveryAt   int64  `json:"last_recovery_at,omitempty"`
+	ProbeType        string `json:"probe_type,omitempty"`
 }
 
 // MonitorEmailItem holds data for a single row in the notification email.
@@ -93,6 +95,76 @@ func monitorRunChecks(urls []string, parallelism int, timeout time.Duration, tra
 		}
 	}
 	return results
+}
+
+// monitorRunPHPProbes runs lightweight uncached PHP probes in parallel.
+func monitorRunPHPProbes(urls []string, parallelism int, timeout time.Duration, transport *http.Transport) []MonitorCheckResult {
+	type indexedResult struct {
+		index  int
+		result MonitorCheckResult
+	}
+
+	results := make([]MonitorCheckResult, len(urls))
+	ch := make(chan indexedResult, len(urls))
+	sem := make(chan struct{}, parallelism)
+	var wg sync.WaitGroup
+
+	for i, entry := range urls {
+		wg.Add(1)
+		go func(idx int, e string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			parts := strings.SplitN(e, ",", 2)
+			homeURL := parts[0]
+			name := ""
+			if len(parts) > 1 {
+				name = parts[1]
+			}
+			ch <- indexedResult{index: idx, result: monitorCheckPHPProbe(homeURL, name, timeout, transport)}
+		}(i, entry)
+	}
+
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	for ir := range ch {
+		results[ir.index] = ir.result
+	}
+	return results
+}
+
+// phpProbeBucket assigns a site name deterministically to one of `slices` buckets.
+func phpProbeBucket(name string, slices int) int {
+	if slices <= 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.ToLower(name)))
+	return int(h.Sum32() % uint32(slices))
+}
+
+// selectPHPProbeTargets chooses which passing sites should get an uncached PHP
+// probe on this run. Sites already failing in monitor.json are always re-probed
+// so PHP outages escalate to auto-recovery in 5 minutes and resolve promptly.
+func selectPHPProbeTargets(allResults []MonitorCheckResult, existingFailing map[string]bool, isTarget bool, slices int, now time.Time) []string {
+	if slices <= 0 {
+		return nil
+	}
+	slot := int((now.Unix() / 300) % int64(slices))
+	var targets []string
+	for _, r := range allResults {
+		if r.HTMLValid == "false" || (r.HTTPCode != "200" && r.HTTPCode != "301") {
+			continue
+		}
+		if !isTarget || slices == 1 || existingFailing[r.Name] || phpProbeBucket(r.Name, slices) == slot {
+			targets = append(targets, r.URL+","+r.Name)
+		}
+	}
+	return targets
 }
 
 // monitorNative is the native Go implementation of the monitor command.
@@ -353,6 +425,76 @@ func monitorNative(cmd *cobra.Command, args []string) {
 		}
 	}
 
+	// ---- Uncached PHP probe pass ----
+	// Catches PHP-FPM lockups/5xx outages that full-page cache masks on GET /.
+	// Fleet runs rotate through 1/N slices (default 6 -> every 30 min per site)
+	// while always re-probing any site already in monitor.json.
+	phpProbeEnabled := !strings.EqualFold(strings.TrimSpace(getVarString(captain, "monitor_php_probe")), "off") && monitorPHPProbeSlices > 0
+	if page == "" && phpProbeEnabled {
+		existingFailing := make(map[string]bool)
+		if raw, err := os.ReadFile(monitorFile); err == nil {
+			var existing []MonitorRecord
+			if json.Unmarshal(raw, &existing) == nil {
+				for _, rec := range existing {
+					existingFailing[rec.Name] = true
+				}
+			}
+		}
+
+		phpTargets := selectPHPProbeTargets(allResults, existingFailing, isTarget, monitorPHPProbeSlices, now)
+		if len(phpTargets) > 0 {
+			phpParallel := parallelism * 3
+			if phpParallel < 30 {
+				phpParallel = 30
+			}
+			var phpFailed []MonitorCheckResult
+			probeList := phpTargets
+			for attempt := 1; attempt <= retryMax; attempt++ {
+				if attempt > 1 {
+					time.Sleep(10 * time.Second)
+				}
+				checkTimeout := 15 * time.Second
+				if attempt == retryMax {
+					checkTimeout = 60 * time.Second
+				}
+				transport := sharedTransport
+				if attempt > 1 {
+					transport = retryTransport
+				}
+				probeResults := monitorRunPHPProbes(probeList, phpParallel, checkTimeout, transport)
+				phpFailed = nil
+				var nextRetry []string
+				for _, pr := range probeResults {
+					if pr.HTTPCode != "200" {
+						phpFailed = append(phpFailed, pr)
+						nextRetry = append(nextRetry, pr.URL+","+pr.Name)
+					}
+				}
+				if len(nextRetry) == 0 {
+					break
+				}
+				if attempt < retryMax {
+					fmt.Printf("PHP probe attempt #%d found %d errors. Checking those URLs again.\n", attempt, len(nextRetry))
+					probeList = nextRetry
+				} else {
+					fmt.Printf("PHP probe attempt #%d found %d errors.\n", attempt, len(nextRetry))
+				}
+			}
+			if len(phpFailed) > 0 {
+				failByName := make(map[string]MonitorCheckResult, len(phpFailed))
+				for _, pf := range phpFailed {
+					streamResult(pf)
+					failByName[pf.Name] = pf
+				}
+				for i, r := range allResults {
+					if pf, ok := failByName[r.Name]; ok {
+						allResults[i] = pf
+					}
+				}
+			}
+		}
+	}
+
 	// ---- State management (replaces monitor.php generate) ----
 	emailContent, restoredCount := monitorGenerate(allResults, monitorFile, originalURLs, captain, system)
 
@@ -483,6 +625,7 @@ func monitorGenerate(logErrors []MonitorCheckResult, monitorFile string, origina
 				monitorRecords[i].HTTPCode = logError.HTTPCode
 				monitorRecords[i].HTMLValid = logError.HTMLValid
 				monitorRecords[i].Error = logError.Error
+				monitorRecords[i].ProbeType = logError.ProbeType
 				found = true
 				break
 			}
@@ -494,6 +637,7 @@ func monitorGenerate(logErrors []MonitorCheckResult, monitorFile string, origina
 				HTTPCode:    logError.HTTPCode,
 				HTMLValid:   logError.HTMLValid,
 				Error:       logError.Error,
+				ProbeType:   logError.ProbeType,
 				CheckCount:  1,
 				NotifyCount: 0,
 				CreatedAt:   timeNow,
@@ -768,7 +912,7 @@ func timeElapsedString(timestamp int64) string {
 	return "just now"
 }
 
-var monitorParallel, monitorRetry int
+var monitorParallel, monitorRetry, monitorPHPProbeSlices int
 var monitorStatsLimit int
 
 var monitorCmd = &cobra.Command{
@@ -835,5 +979,6 @@ func init() {
 	monitorRunCmd.Flags().IntVarP(&monitorRetry, "retry", "r", 3, "Number of retries for failures")
 	monitorRunCmd.Flags().StringVarP(&flagPage, "page", "", "", "Check a specific page, example: --page=/wp-admin/")
 	monitorRunCmd.Flags().BoolVar(&monitorNoRecovery, "no-recovery", false, "Skip PHP auto-recovery for sites that keep failing")
+	monitorRunCmd.Flags().IntVar(&monitorPHPProbeSlices, "php-probe-slices", 6, "Divide fleet into N rotating slices for uncached PHP probes per run (1 = all sites, 0 = off)")
 	monitorStatsCmd.Flags().IntVarP(&monitorStatsLimit, "limit", "l", 20, "Number of monitor runs to show")
 }
