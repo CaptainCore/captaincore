@@ -35,7 +35,7 @@ function _get_private_dir() {
 
     # --- Tier 1: Preferred WP-CLI Method (if in a WP directory) ---
     # Check if wp-cli is set up and if we are in a WP installation.
-    if setup_wp_cli && "$WP_CLI_CMD" core is-installed --quiet &>/dev/null; then
+    if setup_wp_cli 2>/dev/null && "$WP_CLI_CMD" core is-installed --quiet &>/dev/null; then
         local wp_config_path
         wp_config_path=$("$WP_CLI_CMD" config path --quiet 2>/dev/null | tail -1)
         if [ -n "$wp_config_path" ] && [ -f "$wp_config_path" ]; then
@@ -86,6 +86,15 @@ function _get_private_dir() {
         CAPTAINCORE_PRIVATE_DIR="${current_dir}/_wpeprivate"
         echo "$CAPTAINCORE_PRIVATE_DIR"
         return 0
+    fi
+    # If cwd is outside $HOME (e.g. /var/lib/my-app on a standalone VPS),
+    # prefer $HOME/private instead of creating ../private in a system directory.
+    if [[ -n "$HOME" && "$current_dir" != "$HOME" && "$current_dir" != "$HOME/"* ]]; then
+        if mkdir -p "$HOME/private" 2>/dev/null; then
+            CAPTAINCORE_PRIVATE_DIR="$HOME/private"
+            echo "$CAPTAINCORE_PRIVATE_DIR"
+            return 0
+        fi
     fi
     # Relative private check
     if [ -d "../private" ]; then
@@ -786,11 +795,10 @@ function vault_create() {
     if [[ -n "$RCLONE_CMD" && "$RCLONE_CMD" != "rclone" ]]; then
         export PATH="$(dirname "$RCLONE_CMD"):$PATH"
     fi
-    if ! setup_wp_cli; then return 1; fi
 
-    # Check if WP, but allow proceeding if not
+    # Check if WP (WP-CLI is optional so non-WordPress servers can run file-only backups)
     local is_wordpress=false
-    if "$WP_CLI_CMD" core is-installed --quiet; then
+    if setup_wp_cli 2>/dev/null && "$WP_CLI_CMD" core is-installed --quiet 2>/dev/null; then
         is_wordpress=true
     else
         echo "ℹ️  This does not appear to be a WordPress installation. Proceeding with file-only backup." >&2
@@ -811,15 +819,22 @@ function vault_create() {
 
             if (( cache_size_bytes > size_limit_bytes )); then
                 local site_url
-                site_url=$("$WP_CLI_CMD" option get home 2>/dev/null || echo "Unknown Site")
+                if [[ "$is_wordpress" == "true" ]]; then
+                    site_url=$("$WP_CLI_CMD" option get home 2>/dev/null || hostname)
+                else
+                    site_url=$(hostname 2>/dev/null || echo "Unknown Host")
+                fi
                 local cache_size_gb
                 cache_size_gb=$(awk -v bytes="$cache_size_bytes" 'BEGIN { printf "%.2f", bytes / 1024 / 1024 / 1024 }')
 
                 local email_subject="Rclone Cache Warning for ${site_url}"
                 local email_message="Warning: The rclone cache folder at ${rclone_cache_dir} is larger than 10GB. Current size: ${cache_size_gb}GB. This might cause issues with 'vault create' operations."
-                echo "   - ⚠️  Rclone cache is large (${cache_size_gb}GB). Sending email notification to $EMAIL_NOTIFY..."
+                echo "   - ⚠️  Rclone cache is large (${cache_size_gb}GB)." >&2
 
-                "$WP_CLI_CMD" eval "wp_mail( '$EMAIL_NOTIFY', '$email_subject', '$email_message', ['Content-Type: text/html; charset=UTF-8'] );" 2>/dev/null
+                if [[ "$is_wordpress" == "true" ]]; then
+                    echo "   - Sending email notification to $EMAIL_NOTIFY..."
+                    "$WP_CLI_CMD" eval "wp_mail( '$EMAIL_NOTIFY', '$email_subject', '$email_message', ['Content-Type: text/html; charset=UTF-8'] );" 2>/dev/null
+                fi
             fi
         fi
     fi
@@ -837,15 +852,18 @@ function vault_create() {
         echo "   - ✅ Repository found."
     fi
 
-    # --- Create DB Dump in Private Directory ---
-    local private_dir
-    if ! private_dir=$(_get_private_dir); then
-        return 1
-    fi
-    local sql_file_path="${private_dir}/database-backup.sql"
+    # --- Create DB Dump in Private Directory (WordPress only) ---
+    local private_dir=""
+    local sql_file_path=""
     local wp_root_dir
     wp_root_dir=$(realpath ".")
     local temporary_sql_path_in_root="${wp_root_dir}/database-backup.sql"
+    if [[ "$is_wordpress" == "true" ]]; then
+        if ! private_dir=$(_get_private_dir); then
+            return 1
+        fi
+        sql_file_path="${private_dir}/database-backup.sql"
+    fi
 
     # --- WP Freighter scope ---
     # One install can hold a host and many tenants (each its own CaptainCore

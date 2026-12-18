@@ -934,9 +934,10 @@ func siteSSHRefreshNative(cmd *cobra.Command, args []string) {
 		os.Exit(1)
 	}
 
-	// Self-hosted environments (server_id > 0) do not live at the site's external provider.
-	if env.ServerID != "" && env.ServerID != "0" {
-		fmt.Printf("Environment '%s' is hosted on a CaptainCore server; skipping provider refresh.\n", env.Environment)
+	// Self-hosted environments (server_id > 0) and external SSH environments
+	// (details.provider != site.provider) do not live at the site's provider.
+	if envProvider := site.ProviderFor(env); envProvider != site.Provider {
+		fmt.Printf("Environment '%s' is hosted on '%s' (not site provider '%s'); skipping provider refresh.\n", env.Environment, envProvider, site.Provider)
 		os.Exit(1)
 	}
 

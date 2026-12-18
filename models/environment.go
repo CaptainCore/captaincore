@@ -69,6 +69,11 @@ type EnvironmentDetails struct {
 	// reported by the site itself on sync ("wp-content", "app" on Bedrock,
 	// "content/<id>" on a WP Freighter tenant).
 	WPContent string `json:"wp_content"`
+	// Provider overrides the site-level provider for this environment when set
+	// (e.g. "custom" for a standalone external SSH server linked to a Kinsta site).
+	Provider string `json:"provider"`
+	// Start records the environment stack when managed ("plain" for non-WP / files-only).
+	Start string `json:"start"`
 }
 
 type AuthDetails struct {

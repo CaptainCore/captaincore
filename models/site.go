@@ -410,12 +410,19 @@ func ParseTargetString(target string) (environment string, minorTargets []string
 }
 
 // ProviderFor is who hosts one of the site's environments: "captaincore" for
-// an environment on one of our servers, else the site's provider. A Kinsta
-// site can have a Development environment on our servers, which must not get
-// Kinsta's paths and commands.
+// an environment on one of our servers, an explicit per-environment provider
+// stored in details.provider (e.g. "custom" for a standalone SSH server), else
+// the site's provider. A Kinsta site can have a Development environment on our
+// servers or a Realtime environment on an external VPS without getting Kinsta's
+// paths and commands.
 func (s *Site) ProviderFor(env *Environment) string {
-	if env != nil && env.OnOwnServer() {
-		return "captaincore"
+	if env != nil {
+		if env.OnOwnServer() {
+			return "captaincore"
+		}
+		if p := strings.ToLower(strings.TrimSpace(env.ParseDetails().Provider)); p != "" {
+			return p
+		}
 	}
 	return s.Provider
 }
