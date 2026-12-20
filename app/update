@@ -32,6 +32,22 @@ done <<< "$(captaincore config fetch --captain-id=$CAPTAIN_ID)"
 
 site=$1
 
+get_plugin_count() {
+  local target="$1"
+  local attempt raw count
+  for attempt in 1 2; do
+    if raw=$( captaincore ssh "$target" --command="wp plugin list --format=count --skip-plugins --skip-themes" --captain-id=$CAPTAIN_ID 2>/dev/null ); then
+      count=$( printf '%s\n' "$raw" | awk 'NF { last=$0 } END { print last }' | tr -d '[:space:]' )
+      if [[ "$count" =~ ^[0-9]+$ ]]; then
+        echo "$count"
+        return 0
+      fi
+    fi
+    [[ "$attempt" -eq 1 ]] && sleep 2
+  done
+  return 1
+}
+
 run_command() {
 
   # Extract environment
@@ -73,7 +89,7 @@ run_command() {
   echo "Quicksave before update..."
   captaincore quicksave generate $site-$environment --captain-id=$CAPTAIN_ID > /dev/null 2>&1
   quicksave_id_before=$( captaincore quicksave latest $site-$environment --field=hash --captain-id=$CAPTAIN_ID )
-  plugin_count_before=$( captaincore ssh $site-$environment --command="wp plugin list --format=csv --fields=name --skip-plugins --skip-themes | tail -n +2 | wc -l" --captain-id=$CAPTAIN_ID )
+  plugin_count_before=$( get_plugin_count "$site-$environment" )
 
   [[ "$CAPTAINCORE_DEBUG" == "true" ]] && echo "[debug] quicksave_id_before=$quicksave_id_before plugin_count_before=$plugin_count_before"
 
@@ -150,11 +166,11 @@ for line in sys.stdin:
   echo "Quicksave after update..."
   captaincore quicksave generate $site-$environment --captain-id=$CAPTAIN_ID > /dev/null 2>&1
   quicksave_id_after=$( captaincore quicksave latest $site-$environment --field=hash --captain-id=$CAPTAIN_ID )
-  plugin_count_after=$( captaincore ssh $site-$environment --command="wp plugin list --format=csv --fields=name --skip-plugins --skip-themes | tail -n +2 | wc -l" --captain-id=$CAPTAIN_ID )
+  plugin_count_after=$( get_plugin_count "$site-$environment" )
 
   [[ "$CAPTAINCORE_DEBUG" == "true" ]] && echo "[debug] quicksave_id_after=$quicksave_id_after plugin_count_after=$plugin_count_after"
 
-  if [[ $plugin_count_before != $plugin_count_after ]]; then
+  if [[ "$plugin_count_before" =~ ^[0-9]+$ && "$plugin_count_after" =~ ^[0-9]+$ && "$plugin_count_before" != "$plugin_count_after" ]]; then
     mismatch_subject="Plugin update mismatch ($plugin_count_before:$plugin_count_after) on $home_url"
     mismatch_body="Updating plugins on $home_url ($site-$environment) resulted in a mismatch count.<br /><br />Before updating there were $plugin_count_before plugins.<br />After updating there were $plugin_count_after plugins."
     mismatch_content_json=$( echo "$mismatch_body" | php -r 'echo json_encode(file_get_contents("php://stdin"));' )
@@ -174,6 +190,8 @@ for line in sys.stdin:
 	}
 }
 EOF
+  elif [[ "$CAPTAINCORE_DEBUG" == "true" && ( ! "$plugin_count_before" =~ ^[0-9]+$ || ! "$plugin_count_after" =~ ^[0-9]+$ ) ]]; then
+    echo "[debug] Skipping plugin count mismatch check (before='$plugin_count_before' after='$plugin_count_after')"
   fi
 
   if [[ $quicksave_id_before != $quicksave_id_after ]]; then
