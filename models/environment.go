@@ -74,6 +74,9 @@ type EnvironmentDetails struct {
 	Provider string `json:"provider"`
 	// Start records the environment stack when managed ("plain" for non-WP / files-only).
 	Start string `json:"start"`
+	// FathomDisabled is set when an operator explicitly disables Fathom Analytics
+	// so stats-generate and sync-data never re-provision or re-deploy the tracker.
+	FathomDisabled bool `json:"fathom_disabled"`
 }
 
 type AuthDetails struct {

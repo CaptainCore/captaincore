@@ -75,6 +75,22 @@ for legacy in "${branding_slug}-stats.php" "${branding_slug}-tracker.php" "${bra
   fi
 done
 
+# If no tracking IDs are configured (disabled or cleared), remove option and MU-plugin completely.
+trimmed_id="$(echo "${id:-}" | tr -d '[:space:]')"
+if [[ -z "$trimmed_id" || "$trimmed_id" == "[]" || "$trimmed_id" == "null" ]]; then
+  echo "Removing captaincore_fathom option and MU-plugin"
+  if wp core is-installed --network --skip-themes --skip-plugins --skip-packages 2>/dev/null; then
+    wp site option delete captaincore_fathom --skip-themes --skip-plugins --skip-packages >/dev/null 2>&1 || true
+  fi
+  wp option delete captaincore_fathom --skip-themes --skip-plugins --skip-packages >/dev/null 2>&1 || true
+  rm -f "$wp_content/mu-plugins/captaincore-analytics.php" "$wp_content/mu-plugins/captaincore-analytics.js"
+  # Flush object and page caches so removal takes effect immediately
+  wp cache flush --skip-themes --skip-plugins --skip-packages >/dev/null 2>&1 || true
+  wp eval 'if ( function_exists( "rocket_clean_domain" ) ) { rocket_clean_domain(); }' --skip-themes >/dev/null 2>&1 || true
+  wp kinsta cache purge --all >/dev/null 2>&1 || true
+  exit 0
+fi
+
 # Store Fathom tracking IDs in WordPress option (read at runtime, not embedded in file)
 echo "Setting captaincore_fathom option"
 if wp core is-installed --network --skip-themes --skip-plugins --skip-packages 2>/dev/null; then

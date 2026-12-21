@@ -71,6 +71,10 @@ func statsNative(cmd *cobra.Command, args []string) {
 
 	// Parse fathom from environment details
 	envDetails := env.ParseDetails()
+	if envDetails.FathomDisabled {
+		printStats(cmd, 0, nil)
+		return
+	}
 	var fathomAnalytics []struct {
 		Domain string `json:"domain"`
 		Code   string `json:"code"`

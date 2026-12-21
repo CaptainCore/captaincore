@@ -26,3 +26,14 @@ func TestProviderFor(t *testing.T) {
 		}
 	}
 }
+
+func TestFathomDisabledDetails(t *testing.T) {
+	e1 := Environment{Details: `{"fathom":[],"fathom_disabled":true}`}
+	if !e1.ParseDetails().FathomDisabled {
+		t.Errorf("expected FathomDisabled=true")
+	}
+	e2 := Environment{Details: `{"fathom":[{"code":"ABCDEFGH","domain":"example.com"}]}`}
+	if e2.ParseDetails().FathomDisabled {
+		t.Errorf("expected FathomDisabled=false")
+	}
+}

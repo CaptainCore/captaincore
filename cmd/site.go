@@ -1081,9 +1081,15 @@ func siteStatsGenerateNative(cmd *cobra.Command, args []string) {
 		return
 	}
 
+	// Respect explicit opt-out so stats-generate never re-provisions a disabled tracker
+	envDetails := env.ParseDetails()
+	if envDetails.FathomDisabled {
+		fmt.Printf("Skipping %s-%s: Fathom analytics is disabled\n", site.Site, sa.Environment)
+		return
+	}
+
 	// Check skip-already-generated flag
 	if flagSkipAlreadyGenerated {
-		envDetails := env.ParseDetails()
 		if envDetails.Fathom != nil && string(envDetails.Fathom) != "null" && string(envDetails.Fathom) != "" {
 			var fathomArr []struct {
 				Code string `json:"code"`

@@ -71,10 +71,10 @@ func statsDeployNative(cmd *cobra.Command, args []string) {
 	// Freighter "content/<id>"), falling back to wp-content.
 	wpContent := env.WPContentDir(site)
 
-	// Build fathom arguments
+	// Build fathom arguments (empty array removes the tracker when disabled)
 	envDetails := env.ParseDetails()
 	fathomAnalytics := "[]"
-	if envDetails.Fathom != nil && string(envDetails.Fathom) != "null" && string(envDetails.Fathom) != "" {
+	if !envDetails.FathomDisabled && envDetails.Fathom != nil && string(envDetails.Fathom) != "null" && string(envDetails.Fathom) != "" {
 		fathomAnalytics = string(envDetails.Fathom)
 	}
 
@@ -176,7 +176,7 @@ func repairFathomFromSyncResponse(siteArg string, wpContent string, resp []byte,
 	}
 	if !quiet {
 		if count == 0 {
-			fmt.Println("Fathom tracking: cleared leaked code on staging")
+			fmt.Println("Fathom tracking: removed option and MU-plugin")
 		} else {
 			fmt.Printf("Fathom tracking: auto-repaired (%d entry/entries)\n", count)
 		}
