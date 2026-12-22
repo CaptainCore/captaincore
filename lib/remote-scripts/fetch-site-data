@@ -1296,6 +1296,40 @@ if ( $cap_user_ids ) {
     }
 }
 
+// Lightweight content-health counts for detecting accidental mass deletion when an admin user is removed.
+$content_counts = [
+    'pages_publish' => 0,
+    'pages_trash'   => 0,
+    'posts_publish' => 0,
+    'posts_trash'   => 0,
+    'attachments'   => 0,
+];
+$cc_rows = $wpdb->get_results(
+    "SELECT post_type, post_status, COUNT(*) AS cnt
+     FROM {$wpdb->posts}
+     WHERE post_type IN ('page','post','attachment')
+       AND post_status IN ('publish','trash','inherit','private')
+     GROUP BY post_type, post_status"
+);
+foreach ( (array) $cc_rows as $r ) {
+    $cnt = (int) $r->cnt;
+    if ( $r->post_type === 'page' && $r->post_status === 'publish' ) {
+        $content_counts['pages_publish'] = $cnt;
+    } elseif ( $r->post_type === 'page' && $r->post_status === 'trash' ) {
+        $content_counts['pages_trash'] = $cnt;
+    } elseif ( $r->post_type === 'post' && $r->post_status === 'publish' ) {
+        $content_counts['posts_publish'] = $cnt;
+    } elseif ( $r->post_type === 'post' && $r->post_status === 'trash' ) {
+        $content_counts['posts_trash'] = $cnt;
+    } elseif ( $r->post_type === 'attachment' && ( $r->post_status === 'inherit' || $r->post_status === 'private' ) ) {
+        $content_counts['attachments'] += $cnt;
+    }
+}
+$front_page = [
+    'show_on_front' => (string) get_option( 'show_on_front', 'posts' ),
+    'page_on_front' => (int) get_option( 'page_on_front', 0 ),
+];
+
 $out = [
     'collected_at'         => gmdate( 'Y-m-d\TH:i:s\Z' ),
     'total_users'          => (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->users}" ),
@@ -1308,6 +1342,8 @@ $out = [
     'super_admins'         => function_exists( 'get_super_admins' ) ? array_values( get_super_admins() ) : [],
     'injected_users'       => $injected,
     'accounts'             => $accounts,
+    'content_counts'       => $content_counts,
+    'front_page'           => $front_page,
 ];
 echo wp_json_encode( $out );
 }, '{}' );
