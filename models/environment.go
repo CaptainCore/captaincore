@@ -201,7 +201,15 @@ func UpsertEnvironment(env Environment, skipUsers bool) error {
 	if skipUsers {
 		env.Users = existing.Users
 	}
-	return DB.Model(&existing).Updates(env).Error
+	if err := DB.Model(&existing).Updates(env).Error; err != nil {
+		return err
+	}
+	// GORM Updates(struct) skips empty strings, so explicitly sync clearable
+	// update-policy fields when cleared back to "".
+	return DB.Model(&existing).Updates(map[string]interface{}{
+		"updates_exclude_plugins": env.UpdatesExcludePlugins,
+		"updates_exclude_themes":  env.UpdatesExcludeThemes,
+	}).Error
 }
 
 // DeleteEnvironmentByID removes an environment record by its ID.
