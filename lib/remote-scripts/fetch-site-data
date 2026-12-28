@@ -2251,9 +2251,9 @@ wp_full_cmd=(wp)
 wp_bin=$(command -v wp 2>/dev/null)
 if [[ -n "$wp_bin" && -f "$wp_bin" ]] && command -v php >/dev/null 2>&1; then
     cur_mem=$(php -r '$m = ini_get("memory_limit"); if ($m === "" || $m === "-1") { echo -1; } else { $u = strtolower(substr($m, -1)); $v = (int)$m; echo $u === "g" ? $v*1024 : ($u === "m" ? $v : ($u === "k" ? (int)($v/1024) : (int)($v/1048576))); }' 2>/dev/null)
-    if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 512 ) ]]; then
-        if php -d memory_limit=512M "$wp_bin" --version >/dev/null 2>&1; then
-            wp_full_cmd=(php -d memory_limit=512M "$wp_bin")
+    if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 1024 ) ]]; then
+        if php -d memory_limit=1024M "$wp_bin" --version >/dev/null 2>&1; then
+            wp_full_cmd=(php -d memory_limit=1024M "$wp_bin")
         fi
     fi
 fi

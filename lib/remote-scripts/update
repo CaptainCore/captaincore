@@ -56,16 +56,17 @@ done
 # Store current path
 home_directory=$(pwd)
 
-# Use an explicit 512M memory limit when PHP CLI defaults to unlimited (-1) or < 512M.
+# Use an explicit 1024M memory limit when PHP CLI defaults to unlimited (-1) or < 1024M.
 # Some themes compare numeric ini_get("memory_limit") against 256 and downgrade -1 to 256M,
-# causing OOM fatals during WP-CLI updates.
+# causing OOM fatals during WP-CLI updates; 512M is also too tight for heavy plugin stacks
+# when opcache.enable_cli=0.
 WP_CMD=(wp)
 wp_bin=$(command -v wp 2>/dev/null)
 if [[ -n "$wp_bin" && -f "$wp_bin" ]] && command -v php >/dev/null 2>&1; then
   cur_mem=$(php -r '$m = ini_get("memory_limit"); if ($m === "" || $m === "-1") { echo -1; } else { $u = strtolower(substr($m, -1)); $v = (int)$m; echo $u === "g" ? $v*1024 : ($u === "m" ? $v : ($u === "k" ? (int)($v/1024) : (int)($v/1048576))); }' 2>/dev/null)
-  if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 512 ) ]]; then
-    if php -d memory_limit=512M "$wp_bin" --version >/dev/null 2>&1; then
-      WP_CMD=(php -d memory_limit=512M "$wp_bin")
+  if [[ "$cur_mem" == "-1" || ( "$cur_mem" =~ ^[0-9]+$ && "$cur_mem" -lt 1024 ) ]]; then
+    if php -d memory_limit=1024M "$wp_bin" --version >/dev/null 2>&1; then
+      WP_CMD=(php -d memory_limit=1024M "$wp_bin")
     fi
   fi
 fi
